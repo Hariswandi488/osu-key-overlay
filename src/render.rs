@@ -39,8 +39,8 @@ use windows::core::{Result, w};
 use crate::state::KEY_COUNT;
 
 // Ukuran & posisi window (nanti dari config).
-pub const WIN_X: i32 = 100;
-pub const WIN_Y: i32 = 100;
+pub const WIN_X: i32 = 1350;
+pub const WIN_Y: i32 = 875;
 pub const WIN_W: i32 = 360;
 pub const WIN_H: i32 = 150;
 
