@@ -1,6 +1,9 @@
-// M1 — Window overlay kosong: transparan, topmost, click-through, tidak mencuri fokus.
+// M2 — Overlay + input Raw Input (D F J K).
 // Keluar: tekan Ctrl+Alt+Q (atau Ctrl+C di terminal).
 
+mod input;
+
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
@@ -30,6 +33,15 @@ const WIN_W: i32 = 360;
 const WIN_H: i32 = 120;
 const HOTKEY_ID: i32 = 1;
 
+// Tombol yang dipantau (sementara hardcode; nanti dari config.toml di M4).
+const KEY_COUNT: usize = 4;
+const KEY_VKS: [u32; KEY_COUNT] = [0x44, 0x46, 0x4A, 0x4B]; // D F J K
+const KEY_NAMES: [&str; KEY_COUNT] = ["D", "F", "J", "K"];
+
+thread_local! {
+    static PRESSED: Cell<[bool; KEY_COUNT]> = const { Cell::new([false; KEY_COUNT]) };
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -37,8 +49,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 PostQuitMessage(0);
                 LRESULT(0)
             }
+            input::WM_APP_KEY => {
+                on_key(hwnd, wparam.0 as u32, lparam.0 != 0);
+                LRESULT(0)
+            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+/// Dipanggil tiap ada tombol ditekan/dilepas. Gambar ulang HANYA kalau status berubah.
+unsafe fn on_key(hwnd: HWND, vk: u32, pressed: bool) {
+    let Some(i) = KEY_VKS.iter().position(|&k| k == vk) else {
+        return; // bukan tombol yang dipantau
+    };
+    let mut state = PRESSED.get();
+    if state[i] == pressed {
+        return; // auto-repeat saat tombol ditahan: abaikan
+    }
+    state[i] = pressed;
+    PRESSED.set(state);
+
+    println!("{} {}", KEY_NAMES[i], if pressed { "DOWN" } else { "UP" });
+    unsafe {
+        let _ = present(hwnd, &state);
     }
 }
 
@@ -62,7 +96,7 @@ fn in_rounded_rect(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32, r: i32) -> 
     dx * dx + dy * dy <= r * r
 }
 
-fn paint(pixels: &mut [u32]) {
+fn paint(pixels: &mut [u32], pressed: &[bool; KEY_COUNT]) {
     pixels.fill(0); // transparan penuh
 
     // 4 "tombol" contoh (D F J K) hanya untuk membuktikan transparansi bekerja
@@ -70,7 +104,12 @@ fn paint(pixels: &mut [u32]) {
     let (size, gap, left, top) = (70, 15, 15, 25);
     for (i, (r, g, b)) in colors.iter().enumerate() {
         let x = left + i as i32 * (size + gap);
-        let px = premul(*r, *g, *b, 200);
+        // Ditekan = lebih terang dan solid; dilepas = redup/transparan.
+        let px = if pressed[i] {
+            premul(r.saturating_add(60), g.saturating_add(60), b.saturating_add(60), 255)
+        } else {
+            premul(*r, *g, *b, 120)
+        };
         for yy in top..top + size {
             for xx in x..x + size {
                 if in_rounded_rect(xx, yy, x, top, size, size, 12) {
@@ -81,7 +120,7 @@ fn paint(pixels: &mut [u32]) {
     }
 }
 
-unsafe fn present(hwnd: HWND) -> Result<()> {
+unsafe fn present(hwnd: HWND, pressed: &[bool; KEY_COUNT]) -> Result<()> {
     unsafe {
         let screen_dc = GetDC(None);
         let mem_dc = CreateCompatibleDC(Some(screen_dc));
@@ -104,7 +143,7 @@ unsafe fn present(hwnd: HWND) -> Result<()> {
         let old = SelectObject(mem_dc, bmp.into());
 
         let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (WIN_W * WIN_H) as usize);
-        paint(pixels);
+        paint(pixels, pressed);
 
         let dst = POINT { x: WIN_X, y: WIN_Y };
         let src = POINT { x: 0, y: 0 };
@@ -168,13 +207,15 @@ fn main() -> Result<()> {
             None,
         )?;
 
-        present(hwnd)?;
+        present(hwnd, &[false; KEY_COUNT])?;
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
         // Tombol keluar: Ctrl+Alt+Q
         RegisterHotKey(Some(hwnd), HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q' as u32)?;
 
-        println!("Overlay jalan. Tekan Ctrl+Alt+Q untuk keluar.");
+        input::start(hwnd);
+
+        println!("Overlay jalan. Tekan D F J K untuk tes. Ctrl+Alt+Q untuk keluar.");
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
