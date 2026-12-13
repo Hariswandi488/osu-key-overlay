@@ -4,8 +4,6 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-pub const KEY_COUNT: usize = 4;
-
 #[derive(Clone, Copy, Default)]
 pub struct KeyState {
     pub pressed: bool,
@@ -15,7 +13,7 @@ pub struct KeyState {
 }
 
 pub struct AppState {
-    pub keys: [KeyState; KEY_COUNT],
+    pub keys: Vec<KeyState>,
     pub max_kps: u32,
     pub timer_on: bool,
     presses: VecDeque<Instant>,
@@ -23,9 +21,9 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new() -> Self {
+    pub fn new(key_count: usize) -> Self {
         Self {
-            keys: [KeyState::default(); KEY_COUNT],
+            keys: vec![KeyState::default(); key_count],
             max_kps: 0,
             timer_on: false,
             presses: VecDeque::new(),

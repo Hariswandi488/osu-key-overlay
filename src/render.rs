@@ -4,7 +4,7 @@
 // "DC render target", lalu hasilnya didorong ke layar dengan UpdateLayeredWindow.
 // DIB dan semua resource dibuat SEKALI di new(), bukan tiap frame.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
@@ -23,9 +23,9 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWriteCreateFactory,
-    IDWriteFactory, IDWriteTextFormat,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -35,31 +35,49 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::{Result, w};
+use windows_numerics::Vector2;
 
-use crate::state::KEY_COUNT;
+/// Ukuran window dan posisi elemen, dihitung dari config.
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    pub win_w: i32,
+    pub win_h: i32,
+    pub key_size: f32,
+    pub key_gap: f32,
+}
 
-// Ukuran & posisi window (nanti dari config).
-pub const WIN_X: i32 = 1350;
-pub const WIN_Y: i32 = 875;
-pub const WIN_W: i32 = 360;
-pub const WIN_H: i32 = 150;
-
-const KEY_SIZE: f32 = 70.0;
-const KEY_GAP: f32 = 15.0;
-const KEY_LEFT: f32 = 15.0;
+const MARGIN: f32 = 15.0;
 const KEY_TOP: f32 = 40.0;
 
+impl Layout {
+    pub fn new(key_size: u32, key_gap: u32, key_count: usize) -> Self {
+        let (size, gap, n) = (key_size as f32, key_gap as f32, key_count as f32);
+        Self {
+            win_w: (MARGIN * 2.0 + n * size + (n - 1.0) * gap).ceil() as i32,
+            win_h: (KEY_TOP + size + 40.0).ceil() as i32,
+            key_size: size,
+            key_gap: gap,
+        }
+    }
+}
+
 /// Data satu tombol untuk digambar.
+#[derive(Clone, PartialEq)]
 pub struct KeyView {
-    pub label: &'static str,
+    pub label: String,
     pub color: (f32, f32, f32),
     pub level: f32,
     pub count: u32,
 }
 
 /// Semua yang dibutuhkan untuk menggambar satu frame.
+#[derive(Clone, PartialEq)]
 pub struct Frame {
-    pub keys: [KeyView; KEY_COUNT],
+    /// Posisi window di layar.
+    pub pos: (i32, i32),
+    /// Kalau Some: isi background solid (Mode OBS), kalau None: transparan.
+    pub bg: Option<(f32, f32, f32)>,
+    pub keys: Vec<KeyView>,
     pub kps: u32,
     pub max_kps: u32,
 }
@@ -69,6 +87,12 @@ pub struct Renderer {
     brush: ID2D1SolidColorBrush,
     fmt_label: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
+    dwrite: IDWriteFactory,
+    layout: Layout,
+    // Cache layout teks: membuat layout itu mahal, jadi cuma dibuat ulang kalau teksnya berubah.
+    layout_labels: RefCell<Vec<Option<(String, IDWriteTextLayout)>>>,
+    layout_counts: RefCell<Vec<Option<(u32, IDWriteTextLayout)>>>,
+    layout_kps: RefCell<Option<((u32, u32), IDWriteTextLayout)>>,
     mem_dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
@@ -91,7 +115,7 @@ fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
 }
 
 impl Renderer {
-    pub unsafe fn new(software: bool) -> Result<Self> {
+    pub unsafe fn new(software: bool, layout: Layout, key_count: usize) -> Result<Self> {
         unsafe {
             // 1) Memory DC + DIB 32-bit (tempat Direct2D menggambar)
             let screen_dc = GetDC(None);
@@ -101,8 +125,8 @@ impl Renderer {
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: WIN_W,
-                    biHeight: -WIN_H,
+                    biWidth: layout.win_w,
+                    biHeight: -layout.win_h,
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -137,8 +161,8 @@ impl Renderer {
                 &RECT {
                     left: 0,
                     top: 0,
-                    right: WIN_W,
-                    bottom: WIN_H,
+                    right: layout.win_w,
+                    bottom: layout.win_h,
                 },
             )?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -174,6 +198,11 @@ impl Renderer {
                 brush,
                 fmt_label,
                 fmt_small,
+                dwrite,
+                layout,
+                layout_labels: RefCell::new((0..key_count).map(|_| None).collect()),
+                layout_counts: RefCell::new((0..key_count).map(|_| None).collect()),
+                layout_kps: RefCell::new(None),
                 mem_dc,
                 bmp,
                 old,
@@ -183,16 +212,63 @@ impl Renderer {
         }
     }
 
-    unsafe fn text(&self, s: &str, fmt: &IDWriteTextFormat, area: D2D_RECT_F) {
+    unsafe fn make_layout(
+        &self,
+        s: &str,
+        fmt: &IDWriteTextFormat,
+        w: f32,
+        h: f32,
+    ) -> Result<IDWriteTextLayout> {
         let wide: Vec<u16> = s.encode_utf16().collect();
+        unsafe { self.dwrite.CreateTextLayout(&wide, fmt, w, h) }
+    }
+
+    /// Siapkan (buat ulang hanya kalau berubah) semua layout teks SEBELUM mulai menggambar.
+    unsafe fn prepare_layouts(&self, frame: &Frame) -> Result<()> {
         unsafe {
-            self.rt.DrawText(
-                &wide,
-                fmt,
-                &area,
+            let key = (frame.kps, frame.max_kps);
+            let mut kps = self.layout_kps.borrow_mut();
+            if kps.as_ref().map(|(k, _)| *k) != Some(key) {
+                let line = format!("KPS {}    MAX {}", frame.kps, frame.max_kps);
+                *kps = Some((
+                    key,
+                    self.make_layout(&line, &self.fmt_small, self.layout.win_w as f32, 28.0)?,
+                ));
+            }
+
+            let mut labels = self.layout_labels.borrow_mut();
+            let mut counts = self.layout_counts.borrow_mut();
+            for (i, k) in frame.keys.iter().enumerate() {
+                if labels[i].as_ref().map(|(t, _)| t.as_str()) != Some(k.label.as_str()) {
+                    let ks = self.layout.key_size;
+                    labels[i] = Some((
+                        k.label.clone(),
+                        self.make_layout(&k.label, &self.fmt_label, ks, ks)?,
+                    ));
+                }
+                if counts[i].as_ref().map(|(c, _)| *c) != Some(k.count) {
+                    counts[i] = Some((
+                        k.count,
+                        self.make_layout(
+                            &k.count.to_string(),
+                            &self.fmt_small,
+                            self.layout.key_size,
+                            24.0,
+                        )?,
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    unsafe fn draw_layout(&self, x: f32, y: f32, layout: &IDWriteTextLayout) {
+        unsafe {
+            self.rt.DrawTextLayout(
+                Vector2 { X: x, Y: y },
+                layout,
                 &self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
             );
         }
     }
@@ -219,25 +295,35 @@ impl Renderer {
 
     unsafe fn render_inner(&self, hwnd: HWND, frame: &Frame) -> Result<()> {
         unsafe {
+            self.prepare_layouts(frame)?;
+            let labels = self.layout_labels.borrow();
+            let counts = self.layout_counts.borrow();
+            let kps = self.layout_kps.borrow();
+
             let rt = &self.rt;
+            let key_size = self.layout.key_size;
             rt.BeginDraw();
-            rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0))); // transparan penuh
+            match frame.bg {
+                Some((r, g, b)) => rt.Clear(Some(&rgba(r, g, b, 1.0))), // Mode OBS: solid
+                None => rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0))),      // transparan penuh
+            }
 
             // Baris KPS di atas
             self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.9));
-            let line = format!("KPS {}    MAX {}", frame.kps, frame.max_kps);
-            self.text(&line, &self.fmt_small, rect(0.0, 6.0, WIN_W as f32, 34.0));
+            if let Some((_, l)) = kps.as_ref() {
+                self.draw_layout(0.0, 6.0, l);
+            }
 
             // Tombol
             for (i, k) in frame.keys.iter().enumerate() {
-                let x = KEY_LEFT + i as f32 * (KEY_SIZE + KEY_GAP);
-                let cx = x + KEY_SIZE / 2.0;
-                let cy = KEY_TOP + KEY_SIZE / 2.0;
+                let x = MARGIN + i as f32 * (key_size + self.layout.key_gap);
+                let cx = x + key_size / 2.0;
+                let cy = KEY_TOP + key_size / 2.0;
                 let lv = k.level;
 
                 // Glow di belakang tombol, membesar dan menguat saat ditekan
                 if lv > 0.01 {
-                    let half = KEY_SIZE / 2.0 + 6.0 * lv;
+                    let half = key_size / 2.0 + 6.0 * lv;
                     self.brush
                         .SetColor(&rgba(k.color.0, k.color.1, k.color.2, 0.30 * lv));
                     rt.FillRoundedRectangle(
@@ -251,7 +337,7 @@ impl Renderer {
                 }
 
                 // Badan tombol: mengecil sedikit, makin solid dan terang saat ditekan
-                let half = KEY_SIZE / 2.0 * (1.0 - 0.08 * lv);
+                let half = key_size / 2.0 * (1.0 - 0.08 * lv);
                 let mix = 0.25 * lv; // campur ke putih
                 self.brush.SetColor(&rgba(
                     k.color.0 + (1.0 - k.color.0) * mix,
@@ -270,40 +356,29 @@ impl Renderer {
 
                 // Label tombol
                 self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.95));
-                self.text(
-                    k.label,
-                    &self.fmt_label,
-                    rect(
-                        cx - KEY_SIZE / 2.0,
-                        cy - KEY_SIZE / 2.0,
-                        cx + KEY_SIZE / 2.0,
-                        cy + KEY_SIZE / 2.0,
-                    ),
-                );
+                if let Some((_, l)) = labels[i].as_ref() {
+                    self.draw_layout(x, KEY_TOP, l);
+                }
 
                 // Hitungan tekan di bawah tombol
                 self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.8));
-                self.text(
-                    &k.count.to_string(),
-                    &self.fmt_small,
-                    rect(
-                        x,
-                        KEY_TOP + KEY_SIZE + 4.0,
-                        x + KEY_SIZE,
-                        KEY_TOP + KEY_SIZE + 28.0,
-                    ),
-                );
+                if let Some((_, l)) = counts[i].as_ref() {
+                    self.draw_layout(x, KEY_TOP + key_size + 4.0, l);
+                }
             }
 
             rt.EndDraw(None, None)?;
 
             // Dorong hasilnya ke window layered
             let screen_dc = GetDC(None);
-            let dst = POINT { x: WIN_X, y: WIN_Y };
+            let dst = POINT {
+                x: frame.pos.0,
+                y: frame.pos.1,
+            };
             let src = POINT { x: 0, y: 0 };
             let size = SIZE {
-                cx: WIN_W,
-                cy: WIN_H,
+                cx: self.layout.win_w,
+                cy: self.layout.win_h,
             };
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,

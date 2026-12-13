@@ -1,0 +1,40 @@
+# Konfigurasi osu-key-overlay
+# Simpan file ini dan overlay akan memuat ulang otomatis (kira-kira 1 detik).
+# Yang butuh restart: obs_mode, key_size, key_gap, dan jumlah tombol.
+
+[window]
+# Posisi pojok kiri-atas overlay di layar (piksel).
+x = 1350
+y = 850
+
+# Mode OBS: overlay jadi window biasa (muncul di taskbar dan di daftar Window Capture OBS),
+# dengan background solid berwarna `obs_background` untuk di-chroma-key di OBS.
+# Kalau false: overlay transparan, tersembunyi dari taskbar.
+obs_mode = false
+obs_background = "#00FF00"
+
+[layout]
+key_size = 70
+key_gap = 15
+
+# Daftar tombol. Tambah/kurangi blok [[keys]] sesuai kebutuhan (1 sampai 10 tombol).
+# key   : huruf/angka (A-Z, 0-9), simbol ( . , / ; ' [ ] - = ` \ ),
+#         atau nama: Space, Left, Up, Right, Down, Tab, Enter, F1-F12
+# label : teks di tombol (kalau kosong, pakai nama tombol)
+# color : warna #RRGGBB
+
+[[keys]]
+key = "Z"
+color = "#FF69B4"
+
+[[keys]]
+key = "X"
+color = "#64C8FF"
+
+[[keys]]
+key = "."
+color = "#64C8FF"
+
+[[keys]]
+key = "/"
+color = "#FF69B4"
